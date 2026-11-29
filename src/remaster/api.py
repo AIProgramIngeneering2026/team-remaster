@@ -1,0 +1,327 @@
+"""HTTP entry point for the Remaster document processing service."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Annotated, Any
+from uuid import UUID, uuid4
+
+from fastapi import BackgroundTasks, FastAPI, File, Header, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.exceptions import HTTPException
+
+from remaster.dispatcher import Dispatcher
+from remaster.domain.job import InvalidTransition, JobError, JobStatus
+from remaster.domain.job_store import (
+    ConcurrentJobUpdate, IdempotencyConflict, JobStore, StoredJob, utc_now,
+)
+from remaster.processors.contracts import Document, InvalidParams
+from remaster.processors.registry import ProcessorRegistry, UnknownOperation
+from remaster.processors.stats import StatsProcessor
+from remaster.processors.text_extractor import TextExtractor
+from remaster.storage.sqlite import SQLiteJobStore
+
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_JOB_BYTES = 64 * 1024
+FORMATS = {"txt", "pdf", "docx"}
+logger = logging.getLogger(__name__)
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    details: dict[str, Any]
+
+
+class ApiError(Exception):
+    def __init__(self, status_code: int, code: str, message: str, **details: Any) -> None:
+        self.status = status_code
+        self.body = ErrorBody(code=code, message=message, details=details)
+
+
+class DocumentResponse(BaseModel):
+    document_id: UUID
+    filename: str
+    size_bytes: int
+    created_at: datetime
+
+
+class CreateJobBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: UUID
+    operation: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class JobFailure(BaseModel):
+    code: str
+    message: str
+
+
+class JobResponse(BaseModel):
+    id: UUID
+    document_id: UUID
+    operation: str
+    params: dict[str, Any]
+    status: JobStatus
+    result: dict[str, Any] | None
+    error: JobFailure | None
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_record(cls, record: StoredJob) -> "JobResponse":
+        job = record.job
+        error = None if job.error is None else JobFailure(code=job.error.code, message=job.error.message)
+        return cls(
+            id=job.id, document_id=record.document_id, operation=record.operation,
+            params=record.params, status=job.status, result=job.result, error=error,
+            created_at=record.created_at, updated_at=record.updated_at,
+        )
+
+
+async def read_job_body(request: Request) -> dict[str, Any]:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_JOB_BYTES:
+            raise ApiError(413, "payload_too_large", "Job request exceeds 64 KB", max_bytes=MAX_JOB_BYTES)
+        data.extend(chunk)
+    try:
+        body = json.loads(data)
+        json.dumps(body, allow_nan=False)
+    except (ValueError, UnicodeError, RecursionError):
+        raise ApiError(400, "invalid_params", "Invalid JSON request body", field="body") from None
+    return body
+
+
+def validation_error(error: ValidationError | RequestValidationError) -> ApiError:
+    errors = error.errors()
+    if any(tuple(item["loc"]) == ("header", "Idempotency-Key") for item in errors):
+        return ApiError(400, "missing_idempotency_key", "Expected a key of 1 to 64 characters",
+                        field="Idempotency-Key")
+    location = errors[0]["loc"]
+    field = ".".join(str(part) for part in location if part not in {"body", "path"}) or "body"
+    return ApiError(400, "invalid_params", "Invalid or missing request field", field=field)
+
+
+def error_responses(*statuses: int) -> dict[int, dict[str, Any]]:
+    return {status: {"model": ErrorBody} for status in (*statuses, 500)}
+
+
+def create_app(data_dir: str | Path | None = None, *, store: JobStore | None = None) -> FastAPI:
+    directory = Path(data_dir or os.environ.get("REMASTER_DATA_DIR", ".remaster-data"))
+    documents = directory / "documents"
+    job_store: JobStore = store if store is not None else SQLiteJobStore(directory / "jobs.sqlite")
+    registry = ProcessorRegistry([TextExtractor(), StatsProcessor()])
+    dispatcher = Dispatcher(registry)
+
+    def find_document(document_id: str) -> Document | None:
+        path = next(documents.glob(f"{document_id}.*"), None)
+        if path is None:
+            return None
+        return Document(document_id, str(path), path.suffix[1:], path.stat().st_size)
+
+    def require_job(job_id: str) -> StoredJob:
+        record = job_store.get(job_id)
+        if record is None:
+            raise ApiError(404, "job_not_found", "Job not found")
+        return record
+
+    def process_job(job_id: str) -> None:
+        record = job_store.get(job_id)
+        if record is None:
+            return
+        job = record.job
+        try:
+            if job.status is JobStatus.UPLOADED:
+                document = find_document(record.document_id)
+                if document is None:
+                    job.reject(JobError("corrupted_file", "Document is no longer available"))
+                    job_store.save(record)
+                    return
+                if document.format not in FORMATS:
+                    job.reject(JobError("unsupported_format", "Document format is not supported"))
+                    job_store.save(record)
+                    return
+                job.queue()
+                record = job_store.save(record)
+                job = record.job
+            if job.status is not JobStatus.QUEUED:
+                return
+            job.start()
+            record = job_store.save(record)
+        except ConcurrentJobUpdate:
+            return
+
+        document = find_document(record.document_id)
+        if document is None:
+            record.job.fail(JobError("corrupted_file", "Document is no longer available"))
+        else:
+            dispatcher.run_started(record.job, record.operation, document, record.params)
+        job_store.save(record)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        documents.mkdir(parents=True, exist_ok=True)
+        if isinstance(job_store, SQLiteJobStore):
+            job_store.migrate()
+        for job_id in job_store.ids_in(JobStatus.PROCESSING):
+            record = require_job(job_id)
+            record.job.fail(JobError("interrupted", "Processing was interrupted by a restart"))
+            job_store.save(record)
+        pending = job_store.ids_in(JobStatus.UPLOADED, JobStatus.QUEUED)
+
+        async def resume_pending() -> None:
+            for job_id in pending:
+                await asyncio.to_thread(process_job, job_id)
+
+        recovery = asyncio.create_task(resume_pending())
+        try:
+            yield
+        finally:
+            await recovery
+
+    app = FastAPI(
+        title="Remaster — конвейер обработки документов",
+        version="0.1.0",
+        description="Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text и stats.",
+        lifespan=lifespan,
+    )
+
+    @app.exception_handler(ApiError)
+    async def handle_api_error(_: Request, error: ApiError) -> JSONResponse:
+        return JSONResponse(error.body.model_dump(), status_code=error.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation(request: Request, error: RequestValidationError) -> JSONResponse:
+        return await handle_api_error(request, validation_error(error))
+
+    @app.exception_handler(HTTPException)
+    async def handle_http(request: Request, error: HTTPException) -> JSONResponse:
+        messages = {400: ("invalid_params", "Invalid request"), 404: ("not_found", "Route not found"),
+                    405: ("method_not_allowed", "Method not allowed")}
+        code, message = messages.get(error.status_code, ("http_error", "Request failed"))
+        response = await handle_api_error(request, ApiError(error.status_code, code, message))
+        if error.headers:
+            response.headers.update(error.headers)
+        return response
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected(request: Request, error: Exception) -> JSONResponse:
+        logger.error("Unhandled service error", exc_info=error)
+        return await handle_api_error(request, ApiError(500, "internal_error", "Internal service error"))
+
+    @app.post("/documents", status_code=201, responses=error_responses(400, 413), tags=["documents"])
+    def upload_document(file: Annotated[UploadFile, File()]) -> DocumentResponse:
+        filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if not filename:
+            raise ApiError(400, "invalid_params", "File is required", field="file")
+        data = file.file.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise ApiError(413, "file_too_large", "File exceeds 20 MB", max_bytes=MAX_FILE_BYTES)
+        document_id = uuid4()
+        suffix = Path(filename).suffix.lower().lstrip(".")
+        format_name = suffix if suffix in FORMATS else "unsupported"
+        temporary = documents / f".{document_id}.upload"
+        try:
+            temporary.write_bytes(data)
+            temporary.replace(documents / f"{document_id}.{format_name}")
+        finally:
+            temporary.unlink(missing_ok=True)
+        return DocumentResponse(
+            document_id=document_id, filename=filename, size_bytes=len(data), created_at=utc_now(),
+        )
+
+    @app.post(
+        "/jobs", status_code=201, tags=["jobs"],
+        description="Создаёт Job в фоне. Повтор с тем же ключом и телом в течение 24 часов "
+                    "возвращает текущий Job с 200. Другое тело с тем же ключом даёт 409.",
+        responses={200: {"model": JobResponse}, **error_responses(400, 404, 409, 413)},
+        openapi_extra={"requestBody": {"required": True, "content": {
+            "application/json": {"schema": CreateJobBody.model_json_schema()},
+        }}},
+    )
+    async def create_job(
+        request: Request, response: Response, background: BackgroundTasks,
+        key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=64)],
+    ) -> JobResponse:
+        body = await read_job_body(request)
+        try:
+            parsed = CreateJobBody.model_validate(body)
+        except ValidationError as error:
+            raise validation_error(error) from None
+        try:
+            registry.get(parsed.operation).validate_params(parsed.params)
+        except UnknownOperation:
+            raise ApiError(400, "unknown_operation", "Unknown operation",
+                           field="operation", allowed=sorted(registry.operations)) from None
+        except InvalidParams as error:
+            raise ApiError(400, "invalid_params", str(error), field=error.field) from None
+        document_id = str(parsed.document_id)
+        if find_document(document_id) is None:
+            raise ApiError(404, "document_not_found", "Document not found", field="document_id")
+        try:
+            outcome = job_store.create(
+                key, body, document_id=document_id, operation=parsed.operation, params=parsed.params,
+            )
+        except IdempotencyConflict as error:
+            raise ApiError(409, "idempotency_conflict", str(error),
+                           field="Idempotency-Key", job_id=error.job_id) from None
+        if outcome.created:
+            background.add_task(process_job, outcome.record.job.id)
+        else:
+            response.status_code = 200
+        return JobResponse.from_record(outcome.record)
+
+    @app.get("/jobs/{id}", responses=error_responses(400, 404), tags=["jobs"])
+    def get_job(id: UUID) -> JobResponse:
+        return JobResponse.from_record(require_job(str(id)))
+
+    @app.get(
+        "/jobs/{id}/result", responses=error_responses(400, 404, 409), tags=["jobs"],
+        status_code=409, response_model=ErrorBody,
+        description="Файловые результаты недоступны. Результат extract_text и stats находится в GET /jobs/{id}.",
+    )
+    def get_file_result(id: UUID) -> ErrorBody:
+        record = require_job(str(id))
+        raise ApiError(409, "result_not_ready", "File result is not available", status=record.job.status)
+
+    @app.post("/jobs/{id}/cancel", responses=error_responses(400, 404, 409), tags=["jobs"])
+    def cancel_job(id: UUID) -> JobResponse:
+        while True:
+            record = require_job(str(id))
+            try:
+                if not record.job.cancel():
+                    return JobResponse.from_record(record)
+            except InvalidTransition as error:
+                raise ApiError(409, "invalid_transition", str(error), status=error.current) from None
+            try:
+                return JobResponse.from_record(job_store.save(record))
+            except ConcurrentJobUpdate:
+                continue
+
+    original_openapi = app.openapi
+
+    def openapi() -> dict[str, Any]:
+        schema = original_openapi()
+        for path in schema["paths"].values():
+            for operation in path.values():
+                operation["responses"].pop("422", None)
+        schemas = schema["components"]["schemas"]
+        schemas.pop("HTTPValidationError", None)
+        schemas.pop("ValidationError", None)
+        return schema
+
+    app.openapi = openapi
+    return app
+
+
+app = create_app()

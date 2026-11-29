@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from threading import Lock
 from typing import Any
 
-from remaster.domain.job import Job
+from remaster.domain.job import Job, JobStatus
 from remaster.domain.job_store import (
     KEY_LIFETIME,
     ConcurrentJobUpdate,
@@ -54,6 +54,10 @@ class MemoryJobStore:
     def get(self, job_id: str) -> StoredJob | None:
         with self._lock:
             return deepcopy(self._jobs.get(job_id))
+
+    def ids_in(self, *statuses: JobStatus) -> list[str]:
+        with self._lock:
+            return [job_id for job_id, record in self._jobs.items() if record.job.status in statuses]
 
     def save(self, record: StoredJob) -> StoredJob:
         with self._lock:

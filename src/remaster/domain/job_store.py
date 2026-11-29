@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import json
 from typing import Any, Protocol
 
-from remaster.domain.job import Job
+from remaster.domain.job import Job, JobStatus
 
 
 KEY_LIFETIME = timedelta(hours=24)
@@ -60,6 +60,8 @@ class JobStore(Protocol):
         ...
 
     def get(self, job_id: str) -> StoredJob | None: ...
+
+    def ids_in(self, *statuses: JobStatus) -> list[str]: ...
 
     def save(self, record: StoredJob) -> StoredJob:
         """Persist state and outcome together, rejecting stale revisions."""

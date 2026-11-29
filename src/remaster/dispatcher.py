@@ -2,8 +2,8 @@
 
 from typing import Any
 
-from remaster.domain import InvalidTransition, Job, JobError
-from remaster.processors.contracts import Document, ProcessingResult
+from remaster.domain import InvalidTransition, Job, JobError, JobStatus
+from remaster.processors.contracts import Document, ProcessingResult, Processor
 from remaster.processors.registry import ProcessorRegistry
 
 
@@ -28,7 +28,19 @@ class Dispatcher:
         """
         processor = self._registry.get(operation)
         job.start()
+        return self._run(job, processor, document, params)
 
+    def run_started(
+        self, job: Job, operation: str, document: Document, params: dict[str, Any]
+    ) -> Job:
+        """Run a Job after its processing state has been persisted."""
+        if job.status is not JobStatus.PROCESSING:
+            raise InvalidTransition(job.status, JobStatus.PROCESSING)
+        return self._run(job, self._registry.get(operation), document, params)
+
+    def _run(
+        self, job: Job, processor: Processor, document: Document, params: dict[str, Any]
+    ) -> Job:
         try:
             outcome = processor.run(document, params)
         except Exception:
