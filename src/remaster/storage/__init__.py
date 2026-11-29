@@ -1,0 +1,1 @@
+"""Job persistence adapters."""

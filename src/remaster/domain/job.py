@@ -67,6 +67,21 @@ class Job:
     def error(self) -> JobError | None:
         return self._error
 
+    @classmethod
+    def restore(
+        cls, id: str, status: JobStatus, result: dict[str, Any] | None, error: JobError | None
+    ) -> "Job":
+        """Reconstruct a stored Job without replaying lifecycle commands."""
+        if (status is JobStatus.PROCESSED) != (result is not None):
+            raise ValueError("Stored Job result does not match its status")
+        if (status in {JobStatus.REJECTED, JobStatus.FAILED}) != (error is not None):
+            raise ValueError("Stored Job error does not match its status")
+        job = cls(id=id)
+        job._status = status
+        job._result = None if result is None else dict(result)
+        job._error = error
+        return job
+
     def queue(self) -> None:
         self._transition_to(JobStatus.QUEUED)
 
