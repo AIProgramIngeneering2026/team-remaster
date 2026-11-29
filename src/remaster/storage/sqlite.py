@@ -103,6 +103,16 @@ class SQLiteJobStore:
             except KeyError:
                 return None
 
+    def ids_in(self, *statuses: JobStatus) -> list[str]:
+        if not statuses:
+            return []
+        placeholders = ", ".join("?" for _ in statuses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT id FROM jobs WHERE status IN ({placeholders}) ORDER BY created_at", statuses
+            )
+            return [row["id"] for row in rows]
+
     @staticmethod
     def _get(connection: sqlite3.Connection, job_id: str) -> StoredJob:
         row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

@@ -1,416 +1,378 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: Remaster — конвейер обработки документов
+  description: Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text
+    и stats.
   version: 0.1.0
-  description: |
-    Сервис принимает документы (PDF, DOCX, TXT, до 20 МБ) и задания на их обработку.
-    Задание выполняется в фоне (ADR-0001): `POST /jobs` сразу возвращает задание,
-    результат — через `GET /jobs/{id}`.
-
-    Все ошибки — в едином формате `Error`: `{code, message, details}`.
-    Авторизации нет — сервис рассчитан на доверенную среду (ADR-0002).
-
-    Жизненный цикл задания и запрещённые переходы — `docs/architecture.md`.
-
-servers:
-  - url: http://localhost:8000
-
-tags:
-  - name: documents
-  - name: jobs
-
 paths:
   /documents:
     post:
-      tags: [documents]
-      operationId: uploadDocument
-      summary: Загрузить документ
-      description: |
-        Сохраняет файл и возвращает его идентификатор. Формат на этом шаге не проверяется:
-        неподдерживаемый или повреждённый документ отклоняется при проверке задания
-        (задание переходит в `rejected`). Размер проверяется сразу.
+      tags:
+      - documents
+      summary: Upload Document
+      operationId: upload_document_documents_post
       requestBody:
-        required: true
         content:
           multipart/form-data:
             schema:
-              type: object
-              required: [file]
-              properties:
-                file:
-                  type: string
-                  format: binary
+              $ref: '#/components/schemas/Body_upload_document_documents_post'
+        required: true
       responses:
-        "201":
-          description: Документ сохранён
+        '201':
+          description: Successful Response
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Document"
-        "400":
-          description: "Нет поля `file` — `invalid_params`, `details.field = \"file\"`"
+                $ref: '#/components/schemas/DocumentResponse'
+        '400':
+          description: Bad Request
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                code: invalid_params
-                message: file is required
-                details:
-                  field: file
-        "413":
-          description: Файл больше 20 МБ — `file_too_large`, документ не сохраняется
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: Content Too Large
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                code: file_too_large
-                message: file exceeds 20 MB
-                details:
-                  max_bytes: 20971520
-
+                $ref: '#/components/schemas/ErrorBody'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
   /jobs:
     post:
-      tags: [jobs]
-      operationId: createJob
-      summary: Создать задание на обработку
-      description: |
-        Создаёт задание в состоянии `uploaded` и сразу отвечает. Выполнение — в фоне.
-
-        **Идемпотентность.** Заголовок `Idempotency-Key` обязателен. Ключ хранится 24 часа.
-        - Новый ключ → `201`, создано новое задание.
-        - Тот же ключ и то же тело → `200`, прежнее задание в его текущем состоянии, новое не создаётся.
-          Одновременные запросы с одним ключом создают ровно одно задание.
-        - Тот же ключ, другое тело → `409 idempotency_conflict`, задание не создаётся.
-
-        **Проверка запроса** выполняется до создания задания: неизвестная операция,
-        неверные параметры и несуществующий документ отклоняются, задание не создаётся,
-        ключ не запоминается. Параметры проверяет процессор операции (`docs/tool-contract.md`).
-
-        Максимальный размер тела запроса — 64 КБ.
+      tags:
+      - jobs
+      summary: Create Job
+      description: Создаёт Job в фоне. Повтор с тем же ключом и телом в течение 24
+        часов возвращает текущий Job с 200. Другое тело с тем же ключом даёт 409.
+      operationId: create_job_jobs_post
       parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          title: Idempotency-Key
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResponse'
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobResponse'
+          description: OK
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Conflict
+        '413':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Content Too Large
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/CreateJobRequest"
-            examples:
-              extract_text:
-                value:
-                  operation: extract_text
-                  document_id: 3f6c2b1e-9a4d-4c1e-8f0a-2d5b7e9c1a44
-              translate:
-                value:
-                  operation: translate
-                  document_id: 3f6c2b1e-9a4d-4c1e-8f0a-2d5b7e9c1a44
-                  params:
-                    target_lang: en
-      responses:
-        "201":
-          description: Задание создано
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Job"
-        "200":
-          description: Повтор с тем же `Idempotency-Key` и тем же телом — прежнее задание
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Job"
-        "400":
-          description: |
-            - `missing_idempotency_key` — нет заголовка или он длиннее 64 символов;
-            - `unknown_operation` — операции нет среди `extract_text`, `stats`, `convert`, `translate`;
-            - `invalid_params` — нет поля, неверный тип или недопустимое значение; имя поля — в `details.field`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              examples:
-                unknown_operation:
-                  value:
-                    code: unknown_operation
-                    message: "operation 'dance' is not supported"
-                    details:
-                      field: operation
-                      allowed: [extract_text, stats, convert, translate]
-                invalid_params:
-                  value:
-                    code: invalid_params
-                    message: target_lang must be a two-letter language code
-                    details:
-                      field: params.target_lang
-        "404":
-          description: Документа с таким `document_id` нет — `document_not_found`
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        "409":
-          description: Тот же `Idempotency-Key`, но другое тело — `idempotency_conflict`
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                code: idempotency_conflict
-                message: Idempotency-Key was used with a different request body
-                details:
-                  field: Idempotency-Key
-                  job_id: 7d1e4a90-1b2c-4d3e-9f80-6a5b4c3d2e1f
-        "413":
-          description: Тело запроса больше 64 КБ — `payload_too_large`
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-
+              additionalProperties: false
+              properties:
+                document_id:
+                  format: uuid
+                  title: Document Id
+                  type: string
+                operation:
+                  title: Operation
+                  type: string
+                params:
+                  additionalProperties: true
+                  title: Params
+                  type: object
+              required:
+              - document_id
+              - operation
+              title: CreateJobBody
+              type: object
   /jobs/{id}:
     get:
-      tags: [jobs]
-      operationId: getJob
-      summary: Состояние и результат задания
-      description: |
-        `result` заполнен только в `processed`, `error` — только в `rejected` и `failed`.
+      tags:
+      - jobs
+      summary: Get Job
+      operationId: get_job_jobs__id__get
       parameters:
-        - $ref: "#/components/parameters/JobId"
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Id
       responses:
-        "200":
-          description: Задание
+        '200':
+          description: Successful Response
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Job"
-        "404":
-          description: Задания нет — `job_not_found`
+                $ref: '#/components/schemas/JobResponse'
+        '400':
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
   /jobs/{id}/result:
     get:
-      tags: [jobs]
-      operationId: getJobResultFile
-      summary: Файл результата (для операции convert)
-      description: |
-        Возвращает сконвертированный файл. Для остальных операций результат — в поле `result` задания.
+      tags:
+      - jobs
+      summary: Get File Result
+      description: Файловые результаты недоступны. Результат extract_text и stats
+        находится в GET /jobs/{id}.
+      operationId: get_file_result_jobs__id__result_get
       parameters:
-        - $ref: "#/components/parameters/JobId"
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Id
       responses:
-        "200":
-          description: Файл результата
-          content:
-            application/pdf:
-              schema:
-                type: string
-                format: binary
-            text/plain:
-              schema:
-                type: string
-        "404":
-          description: Задания нет — `job_not_found`
+        '409':
+          description: Successful Response
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-        "409":
-          description: |
-            `result_not_ready` — задание не в `processed` (ещё выполняется, отклонено, упало или отменено)
-            либо его операция не `convert`; текущее состояние — в `details.status`.
+                $ref: '#/components/schemas/ErrorBody'
+        '400':
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
   /jobs/{id}/cancel:
     post:
-      tags: [jobs]
-      operationId: cancelJob
-      summary: Отменить задание
-      description: |
-        Отмена возможна только до начала выполнения — из `uploaded` и `queued`.
-        Повторная отмена уже отменённого задания безопасна: `200`, состояние не меняется.
-        Если отмена и взятие в работу пришли одновременно, выполняется первый переход.
+      tags:
+      - jobs
+      summary: Cancel Job
+      operationId: cancel_job_jobs__id__cancel_post
       parameters:
-        - $ref: "#/components/parameters/JobId"
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Id
       responses:
-        "200":
-          description: Задание в состоянии `cancelled`
+        '200':
+          description: Successful Response
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Job"
-        "404":
-          description: Задания нет — `job_not_found`
+                $ref: '#/components/schemas/JobResponse'
+        '400':
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-        "409":
-          description: |
-            `invalid_transition` — задание уже выполняется или завершено
-            (`processing`, `processed`, `rejected`, `failed`); текущее состояние — в `details.status`.
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
-              example:
-                code: invalid_transition
-                message: cannot cancel job in state processing
-                details:
-                  status: processing
-
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Conflict
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
 components:
-  parameters:
-    IdempotencyKey:
-      name: Idempotency-Key
-      in: header
-      required: true
-      description: Строка до 64 символов, которую генерирует клиент. Хранится 24 часа.
-      schema:
-        type: string
-        minLength: 1
-        maxLength: 64
-    JobId:
-      name: id
-      in: path
-      required: true
-      schema:
-        type: string
-        format: uuid
-
   schemas:
-    Error:
-      type: object
-      description: Единый формат всех ошибок API
-      required: [code, message]
+    Body_upload_document_documents_post:
       properties:
-        code:
+        file:
           type: string
-          description: Машиночитаемый код ошибки
-          enum:
-            - invalid_params
-            - missing_idempotency_key
-            - unknown_operation
-            - document_not_found
-            - job_not_found
-            - idempotency_conflict
-            - invalid_transition
-            - result_not_ready
-            - file_too_large
-            - payload_too_large
-            - internal_error
-        message:
-          type: string
-          description: Описание для человека
-        details:
-          type: object
-          description: Подробности — например, `field` с именем неверного поля или `status` с текущим состоянием
-          additionalProperties: true
-
-    Document:
+          contentMediaType: application/octet-stream
+          title: File
       type: object
-      required: [document_id, filename, size_bytes, created_at]
+      required:
+      - file
+      title: Body_upload_document_documents_post
+    DocumentResponse:
       properties:
         document_id:
           type: string
           format: uuid
+          title: Document Id
         filename:
           type: string
+          title: Filename
         size_bytes:
           type: integer
+          title: Size Bytes
         created_at:
           type: string
           format: date-time
-
-    CreateJobRequest:
+          title: Created At
       type: object
-      required: [operation, document_id]
-      additionalProperties: false
-      properties:
-        operation:
-          type: string
-          description: Имя операции. Список — в `ProcessorRegistry`; неизвестное имя → `unknown_operation`
-          example: extract_text
-        document_id:
-          type: string
-          format: uuid
-        params:
-          type: object
-          description: |
-            Параметры операции, проверяет процессор:
-            - `extract_text`, `stats` — без параметров;
-            - `convert` — `target_format`: `pdf` или `txt`; пары DOCX → PDF, TXT → PDF, PDF → TXT, DOCX → TXT,
-              для остальных задание завершится в `failed` с `unsupported_conversion`;
-            - `translate` — `target_lang` (обязательно), `source_lang` (необязательно; если передан —
-              проверяется так же), двухбуквенные коды языков.
-          additionalProperties: true
-          default: {}
-
-    JobStatus:
-      type: string
-      enum: [uploaded, queued, processing, processed, rejected, failed, cancelled]
-
-    JobError:
-      type: object
-      description: Причина, по которой задание оказалось в `rejected` или `failed`
-      required: [code, message]
+      required:
+      - document_id
+      - filename
+      - size_bytes
+      - created_at
+      title: DocumentResponse
+    ErrorBody:
       properties:
         code:
           type: string
-          enum:
-            - unsupported_format
-            - corrupted_file
-            - parse_error
-            - text_too_long
-            - unsupported_conversion
-            - translation_unavailable
-            - translation_rejected
-            - translation_bad_response
-            - interrupted
-            - internal_error
+          title: Code
         message:
           type: string
-
-    Job:
+          title: Message
+        details:
+          additionalProperties: true
+          type: object
+          title: Details
       type: object
-      required: [id, document_id, operation, params, status, created_at, updated_at]
+      required:
+      - code
+      - message
+      - details
+      title: ErrorBody
+    JobFailure:
+      properties:
+        code:
+          type: string
+          title: Code
+        message:
+          type: string
+          title: Message
+      type: object
+      required:
+      - code
+      - message
+      title: JobFailure
+    JobResponse:
       properties:
         id:
           type: string
           format: uuid
+          title: Id
         document_id:
           type: string
           format: uuid
+          title: Document Id
         operation:
           type: string
+          title: Operation
         params:
-          type: object
           additionalProperties: true
+          type: object
+          title: Params
         status:
-          $ref: "#/components/schemas/JobStatus"
+          $ref: '#/components/schemas/JobStatus'
         result:
-          type: object
-          nullable: true
-          description: |
-            Только в `processed`. Зависит от операции:
-            - `extract_text` — `{text}`;
-            - `stats` — `{words, chars, paragraphs, top_words}`;
-            - `translate` — `{text, source_lang, target_lang}`;
-            - `convert` — `{format, size_bytes}`, сам файл — `GET /jobs/{id}/result`.
-          additionalProperties: true
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Result
         error:
-          allOf:
-            - $ref: "#/components/schemas/JobError"
-          nullable: true
+          anyOf:
+          - $ref: '#/components/schemas/JobFailure'
+          - type: 'null'
         created_at:
           type: string
           format: date-time
+          title: Created At
         updated_at:
           type: string
           format: date-time
+          title: Updated At
+      type: object
+      required:
+      - id
+      - document_id
+      - operation
+      - params
+      - status
+      - result
+      - error
+      - created_at
+      - updated_at
+      title: JobResponse
+    JobStatus:
+      type: string
+      enum:
+      - uploaded
+      - queued
+      - processing
+      - processed
+      - rejected
+      - failed
+      - cancelled
+      title: JobStatus
