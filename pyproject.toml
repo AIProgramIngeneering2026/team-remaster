@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3",
+    "coverage>=7.10",
     "httpx>=0.27",
     "PyYAML>=6.0",
 ]
@@ -34,3 +35,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.coverage.run]
+branch = true
+source = ["remaster"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true

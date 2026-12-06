@@ -137,3 +137,29 @@ def test_z6_rejects_restart_after_success() -> None:
         job.start()
 
     assert job.status is JobStatus.PROCESSED
+
+
+@pytest.mark.parametrize(
+    ("before", "command", "current", "target"),
+    [
+        ((), "start", JobStatus.UPLOADED, JobStatus.PROCESSING),
+        (("queue",), "queue", JobStatus.QUEUED, JobStatus.QUEUED),
+        (("queue", "start"), "cancel", JobStatus.PROCESSING, JobStatus.CANCELLED),
+        (("cancel",), "queue", JobStatus.CANCELLED, JobStatus.QUEUED),
+    ],
+)
+def test_job_with_forbidden_command_rejects_transition_without_mutation(
+    before: tuple[str, ...], command: str, current: JobStatus, target: JobStatus,
+) -> None:
+    job = Job(id="job-1")
+    for step in before:
+        getattr(job, step)()
+
+    with pytest.raises(InvalidTransition) as error:
+        getattr(job, command)()
+
+    assert error.value.current is current
+    assert error.value.target is target
+    assert job.status is current
+    assert job.result is None
+    assert job.error is None
