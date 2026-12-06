@@ -62,7 +62,15 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-CI выполняет эту же команду для каждого pull request. Переменные локальной среды перечислены в `.env.example`; файл `.env` с локальными значениями не попадает в Git.
+Проверка покрытия с учётом ветвлений:
+
+```bash
+python -m coverage run -m pytest
+python -m coverage report
+```
+
+CI выполняет обе команды для каждого pull request. Порог покрытия — 80%.
+Переменные локальной среды перечислены в `.env.example`; файл `.env` с локальными значениями не попадает в Git.
 
 ### HTTP API
 
