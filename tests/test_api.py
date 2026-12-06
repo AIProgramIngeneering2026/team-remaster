@@ -1,4 +1,6 @@
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -142,4 +144,44 @@ def test_openapi_file_matches_http_contract(tmp_path):
                        operation["responses"])
 
     assert list(operations(documented)) == list(operations(actual))
+    for schema in (documented, actual):
+        upload_ref = schema["paths"]["/documents"]["post"]["requestBody"]["content"][
+            "multipart/form-data"
+        ]["schema"]["$ref"]
+        upload_schema = schema["components"]["schemas"][upload_ref.rsplit("/", 1)[-1]]
+        file_schema = upload_schema["properties"]["file"]
+        assert file_schema["type"] == "string"
+        assert file_schema["contentMediaType"] == "application/octet-stream"
+        # FastAPI versions can add a redundant binary format to this OpenAPI 3.1 schema.
+        if file_schema.get("format") == "binary":
+            del file_schema["format"]
     assert documented["components"]["schemas"] == actual["components"]["schemas"]
+
+
+def test_app_startup_with_empty_database_applies_schema_migration(tmp_path):
+    database = tmp_path / "jobs.sqlite"
+    database.touch()
+
+    with TestClient(create_app(tmp_path)):
+        with closing(sqlite3.connect(database)) as connection:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            jobs = connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            keys = connection.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone()[0]
+
+    assert version >= 1
+    assert (jobs, keys) == (0, 0)
+
+
+def test_submit_with_unsupported_document_records_rejection(tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        document_id = upload(client, filename="document.bin")
+
+        created = submit(client, document_id)
+        assert created.status_code == 201
+        result = client.get(f"/jobs/{created.json()['id']}")
+
+        assert result.status_code == 200
+        job = result.json()
+        assert job["status"] == "rejected"
+        assert job["result"] is None
+        assert job["error"]["code"] == "unsupported_format"
