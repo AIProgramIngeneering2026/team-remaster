@@ -80,9 +80,9 @@ class Processor(Protocol):
 |---|---|---|
 | `parse_error` | `TextExtractor`, `StatsProcessor`, `FormatConverter` | Сигнатура файла верная, но содержимое не читается (файл обрезан) |
 | `text_too_long` | `Translator` | Текст длиннее 50 000 символов |
-| `translation_unavailable` | `Translator` | Сервис перевода не ответил или вернул 5xx после 3 попыток |
-| `translation_rejected` | `Translator` | Сервис перевода отклонил запрос ответом 4xx (кроме 429), например `400` из-за неподдерживаемой пары языков; повтор не делается, HTTP-статус — в `error.message` |
-| `translation_bad_response` | `Translator` | Сервис перевода вернул не JSON или ответ без поля с переводом; повтор не делается |
+| `translation_unavailable` | `Translator` | Исчерпаны попытки или общий бюджет после временной ошибки |
+| `translation_rejected` | `Translator` | Сервис перевода отклонил запрос ответом 4xx. Повтор не делается, HTTP-статус — в `error.message` |
+| `translation_bad_response` | `Translator` | Нарушение контракта статуса, типа содержимого или непустого поля перевода. Повтор не делается |
 | `unsupported_conversion` | `FormatConverter` | Конвертации из формата документа в запрошенный формат нет (PDF → PDF, TXT → TXT) |
 | `internal_error` | Dispatcher | Процессор выбросил исключение |
 
@@ -140,12 +140,11 @@ class Processor(Protocol):
 
 `Translator` не знает протокола LibreTranslate — он вызывает `TranslationClient.translate(text, source_lang, target_lang) -> str`.
 Адаптер:
-- ставит таймаут 10 с на запрос;
-- повторяет запрос до 3 раз с паузой только при таймауте, ответе 5xx и ответе `429 Too Many Requests`
-  (для `429` пауза — из заголовка `Retry-After`, но не больше 10 с);
-- при остальных ответах 4xx сразу бросает `TranslationRejected` без повторов — повтор того же запроса даст тот же отказ;
-- при ответе не в JSON или без поля с переводом сразу бросает `TranslationBadResponse` без повторов;
-- после исчерпания попыток бросает `TranslationUnavailable`;
+- ограничивает попытку 5 секундами, всю операцию 12 секундами и тремя попытками;
+- повторяет запрос при таймауте, временной ошибке связи или HTTP 502, 503, 504;
+- проверяет HTTP 200, тип `application/json` и непустую строку `translatedText`;
+- при 4xx и нарушении контракта завершает операцию без повтора;
+- сообщает об ошибке через `TranslationError` с кодом из таблицы;
 - в тестах заменяется fake-сервером с управляемыми ответами (успех, задержка, 500, мусор).
 
 `Translator` превращает эти исключения в `ProcessingResult(ok=False, ...)` с кодами из таблицы ошибок.
