@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Remaster — конвейер обработки документов
-  description: Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text
-    и stats.
+  description: Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text,
+    stats и translate.
   version: 0.1.0
 paths:
   /documents:
@@ -169,8 +169,8 @@ paths:
       tags:
       - jobs
       summary: Get File Result
-      description: Файловые результаты недоступны. Результат extract_text и stats
-        находится в GET /jobs/{id}.
+      description: Файловые результаты недоступны. Результат операций находится
+        в GET /jobs/{id}.
       operationId: get_file_result_jobs__id__result_get
       parameters:
       - name: id
