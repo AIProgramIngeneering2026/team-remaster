@@ -26,6 +26,8 @@ from remaster.processors.contracts import Document, InvalidParams
 from remaster.processors.registry import ProcessorRegistry, UnknownOperation
 from remaster.processors.stats import StatsProcessor
 from remaster.processors.text_extractor import TextExtractor
+from remaster.processors.translation import TranslationProcessor
+from remaster.translation_client import TranslationClient
 from remaster.storage.sqlite import SQLiteJobStore
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -116,11 +118,17 @@ def error_responses(*statuses: int) -> dict[int, dict[str, Any]]:
     return {status: {"model": ErrorBody} for status in (*statuses, 500)}
 
 
-def create_app(data_dir: str | Path | None = None, *, store: JobStore | None = None) -> FastAPI:
+def create_app(
+    data_dir: str | Path | None = None, *,
+    store: JobStore | None = None, translation: TranslationClient | None = None,
+) -> FastAPI:
     directory = Path(data_dir or os.environ.get("REMASTER_DATA_DIR", ".remaster-data"))
     documents = directory / "documents"
     job_store: JobStore = store if store is not None else SQLiteJobStore(directory / "jobs.sqlite")
-    registry = ProcessorRegistry([TextExtractor(), StatsProcessor()])
+    translator = translation if translation is not None else TranslationClient(
+        os.environ.get("TRANSLATION_BASE_URL", "http://localhost:5000"),
+    )
+    registry = ProcessorRegistry([TextExtractor(), StatsProcessor(), TranslationProcessor(translator)])
     dispatcher = Dispatcher(registry)
 
     def find_document(document_id: str) -> Document | None:
@@ -192,7 +200,7 @@ def create_app(data_dir: str | Path | None = None, *, store: JobStore | None = N
     app = FastAPI(
         title="Remaster — конвейер обработки документов",
         version="0.1.0",
-        description="Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text и stats.",
+        description="Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text, stats и translate.",
         lifespan=lifespan,
     )
 
@@ -288,7 +296,7 @@ def create_app(data_dir: str | Path | None = None, *, store: JobStore | None = N
     @app.get(
         "/jobs/{id}/result", responses=error_responses(400, 404, 409), tags=["jobs"],
         status_code=409, response_model=ErrorBody,
-        description="Файловые результаты недоступны. Результат extract_text и stats находится в GET /jobs/{id}.",
+        description="Файловые результаты недоступны. Результат операций находится в GET /jobs/{id}.",
     )
     def get_file_result(id: UUID) -> ErrorBody:
         record = require_job(str(id))

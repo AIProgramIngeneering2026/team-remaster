@@ -87,14 +87,20 @@ Swagger UI доступен на `http://127.0.0.1:8000/docs`. Контракт 
 этот путь. При старте сервис применяет миграции к базе.
 
 Загрузите PDF, DOCX или TXT через `POST /documents`, затем передайте
-`document_id`, операцию `extract_text` или `stats` и заголовок
+`document_id`, операцию `extract_text`, `stats` или `translate` и заголовок
 `Idempotency-Key` в `POST /jobs`. Результат возвращается в поле `result`
-маршрута `GET /jobs/{id}`. Конвертация, перевод и файловые результаты
+маршрута `GET /jobs/{id}`. Конвертация и файловые результаты
 в текущей версии недоступны.
 
 После перезапуска задания в `uploaded` и `queued` подхватываются снова,
 а прерванные задания в `processing` переходят в `failed` с кодом
 `interrupted`. Готовые результаты остаются доступны.
+
+Для `translate` укажите `params.target_lang` (например, `fr`) и при необходимости
+`params.source_lang`. Без языка источника сервис передаёт LibreTranslate значение
+`auto`. Адрес LibreTranslate берётся из `TRANSLATION_BASE_URL`, по умолчанию
+`http://localhost:5000`. Успешный ответ поставщика — HTTP 200, `application/json`
+и непустая строка `translatedText`. Неподходящий ответ завершает Job ошибкой.
 
 ### Хранилище заданий
 
