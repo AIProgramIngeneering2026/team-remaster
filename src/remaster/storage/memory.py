@@ -51,6 +51,9 @@ class MemoryJobStore:
             self._keys[key] = (body, record.job.id, now + KEY_LIFETIME)
             return CreateJobResult(deepcopy(record), created=True)
 
+    def ping(self) -> bool:
+        return True
+
     def get(self, job_id: str) -> StoredJob | None:
         with self._lock:
             return deepcopy(self._jobs.get(job_id))

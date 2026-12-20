@@ -5,6 +5,41 @@ info:
     stats и translate.
   version: 0.1.0
 paths:
+  /health/live:
+    get:
+      tags:
+      - health
+      summary: Health Live
+      description: 'Liveness: процесс отвечает по HTTP и не зависит от доступности
+        БД.'
+      operationId: health_live_health_live_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /health/ready:
+    get:
+      tags:
+      - health
+      summary: Health Ready
+      description: 'Readiness: обязательная БД доступна, а схема применена.'
+      operationId: health_ready_health_ready_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: Database is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
   /documents:
     post:
       tags:
@@ -169,8 +204,8 @@ paths:
       tags:
       - jobs
       summary: Get File Result
-      description: Файловые результаты недоступны. Результат операций находится
-        в GET /jobs/{id}.
+      description: Файловые результаты недоступны. Результат операций находится в
+        GET /jobs/{id}.
       operationId: get_file_result_jobs__id__result_get
       parameters:
       - name: id
@@ -256,6 +291,7 @@ components:
       properties:
         file:
           type: string
+          format: binary
           contentMediaType: application/octet-stream
           title: File
       type: object
@@ -303,6 +339,15 @@ components:
       - message
       - details
       title: ErrorBody
+    HealthResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+      type: object
+      required:
+      - status
+      title: HealthResponse
     JobFailure:
       properties:
         code:

@@ -28,6 +28,8 @@ from remaster.processors.stats import StatsProcessor
 from remaster.processors.text_extractor import TextExtractor
 from remaster.processors.translation import TranslationProcessor
 from remaster.translation_client import TranslationClient
+from remaster.storage.factory import store_from_database_url
+from remaster.storage.postgres import PostgresJobStore, StorageUnavailable
 from remaster.storage.sqlite import SQLiteJobStore
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
@@ -40,6 +42,10 @@ class ErrorBody(BaseModel):
     code: str
     message: str
     details: dict[str, Any]
+
+
+class HealthResponse(BaseModel):
+    status: str
 
 
 class ApiError(Exception):
@@ -124,7 +130,16 @@ def create_app(
 ) -> FastAPI:
     directory = Path(data_dir or os.environ.get("REMASTER_DATA_DIR", ".remaster-data"))
     documents = directory / "documents"
-    job_store: JobStore = store if store is not None else SQLiteJobStore(directory / "jobs.sqlite")
+    if store is not None:
+        job_store: JobStore = store
+    elif data_dir is not None:
+        job_store = SQLiteJobStore(Path(data_dir) / "jobs.sqlite")
+    else:
+        database_url = os.environ.get("DATABASE_URL")
+        job_store = (
+            store_from_database_url(database_url) if database_url
+            else SQLiteJobStore(directory / "jobs.sqlite")
+        )
     translator = translation if translation is not None else TranslationClient(
         os.environ.get("TRANSLATION_BASE_URL", "http://localhost:5000"),
     )
@@ -181,11 +196,22 @@ def create_app(
         documents.mkdir(parents=True, exist_ok=True)
         if isinstance(job_store, SQLiteJobStore):
             job_store.migrate()
-        for job_id in job_store.ids_in(JobStatus.PROCESSING):
+        elif isinstance(job_store, PostgresJobStore):
+            try:
+                job_store.migrate()
+            except StorageUnavailable:
+                logger.warning("PostgreSQL is unavailable at startup; readiness will recover")
+        try:
+            processing = job_store.ids_in(JobStatus.PROCESSING)
+            pending = job_store.ids_in(JobStatus.UPLOADED, JobStatus.QUEUED)
+        except StorageUnavailable:
+            logger.warning("PostgreSQL is unavailable at startup; pending Jobs were not resumed")
+            processing = []
+            pending = []
+        for job_id in processing:
             record = require_job(job_id)
             record.job.fail(JobError("interrupted", "Processing was interrupted by a restart"))
             job_store.save(record)
-        pending = job_store.ids_in(JobStatus.UPLOADED, JobStatus.QUEUED)
 
         async def resume_pending() -> None:
             for job_id in pending:
@@ -226,6 +252,26 @@ def create_app(
     async def handle_unexpected(request: Request, error: Exception) -> JSONResponse:
         logger.error("Unhandled service error", exc_info=error)
         return await handle_api_error(request, ApiError(500, "internal_error", "Internal service error"))
+
+    @app.get("/health/live", response_model=HealthResponse, tags=["health"])
+    def health_live() -> HealthResponse:
+        """Liveness probe: answers while the process is alive and never touches the database."""
+        return HealthResponse(status="alive")
+
+    @app.get(
+        "/health/ready", response_model=HealthResponse, tags=["health"],
+        responses={503: {"model": HealthResponse, "description": "Database is unavailable"}},
+    )
+    def health_ready(response: Response) -> HealthResponse:
+        """Readiness probe: the mandatory database is reachable and the schema is migrated."""
+        try:
+            ready = job_store.ping()
+        except Exception:
+            ready = False
+        if ready:
+            return HealthResponse(status="ready")
+        response.status_code = 503
+        return HealthResponse(status="not_ready")
 
     @app.post("/documents", status_code=201, responses=error_responses(400, 413), tags=["documents"])
     def upload_document(file: Annotated[UploadFile, File()]) -> DocumentResponse:

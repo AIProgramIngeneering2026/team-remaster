@@ -61,6 +61,10 @@ class JobStore(Protocol):
 
     def get(self, job_id: str) -> StoredJob | None: ...
 
+    def ping(self) -> bool:
+        """Return whether the mandatory storage is currently reachable."""
+        ...
+
     def ids_in(self, *statuses: JobStatus) -> list[str]: ...
 
     def save(self, record: StoredJob) -> StoredJob:
