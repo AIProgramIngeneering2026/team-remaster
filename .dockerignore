@@ -1,0 +1,13 @@
+.git
+.venv
+venv
+.env
+.env.*
+.remaster-data
+.p7-demo
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.coverage
+htmlcov

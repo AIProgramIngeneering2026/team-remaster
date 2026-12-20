@@ -62,6 +62,15 @@ class SQLiteJobStore:
                 connection.execute(f"PRAGMA user_version = {target}")
                 version = target
 
+    def ping(self) -> bool:
+        """Check that the file database and migrated job schema are accessible."""
+        try:
+            with self._connect() as connection:
+                connection.execute("SELECT 1 FROM jobs LIMIT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+
     def create(
         self,
         key: str,

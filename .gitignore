@@ -19,3 +19,4 @@ dist/
 *.sqlite
 *.sqlite3
 .remaster-data/
+.p7-demo/
