@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
@@ -22,6 +23,7 @@ from remaster.domain.job import InvalidTransition, JobError, JobStatus
 from remaster.domain.job_store import (
     ConcurrentJobUpdate, IdempotencyConflict, JobStore, StoredJob, utc_now,
 )
+from remaster.events import configure_events, log_event, new_correlation_id
 from remaster.processors.contracts import Document, InvalidParams
 from remaster.processors.registry import ProcessorRegistry, UnknownOperation
 from remaster.processors.stats import StatsProcessor
@@ -35,7 +37,11 @@ from remaster.storage.sqlite import SQLiteJobStore
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_JOB_BYTES = 64 * 1024
 FORMATS = {"txt", "pdf", "docx"}
-logger = logging.getLogger(__name__)
+
+
+def _route_path(request: Request) -> str:
+    route = request.scope.get("route")
+    return getattr(route, "path", "<unmatched>")
 
 
 class ErrorBody(BaseModel):
@@ -128,6 +134,7 @@ def create_app(
     data_dir: str | Path | None = None, *,
     store: JobStore | None = None, translation: TranslationClient | None = None,
 ) -> FastAPI:
+    configure_events()
     directory = Path(data_dir or os.environ.get("REMASTER_DATA_DIR", ".remaster-data"))
     documents = directory / "documents"
     if store is not None:
@@ -158,21 +165,37 @@ def create_app(
             raise ApiError(404, "job_not_found", "Job not found")
         return record
 
-    def process_job(job_id: str) -> None:
+    def process_job(job_id: str, correlation_id: str | None = None) -> None:
         record = job_store.get(job_id)
         if record is None:
             return
+
+        def job_fields(saved: StoredJob, outcome: str, **extra: Any) -> dict[str, Any]:
+            fields: dict[str, Any] = {
+                "job_id": saved.job.id,
+                "operation": saved.operation,
+                "outcome": outcome,
+            }
+            if correlation_id is not None:
+                fields["correlation_id"] = correlation_id
+            fields.update(extra)
+            return fields
+
+        def finish(saved: StoredJob) -> None:
+            extra = {} if saved.job.error is None else {"error_code": saved.job.error.code}
+            log_event("job.finished", **job_fields(saved, saved.job.status.value, **extra))
+
         job = record.job
         try:
             if job.status is JobStatus.UPLOADED:
                 document = find_document(record.document_id)
                 if document is None:
                     job.reject(JobError("corrupted_file", "Document is no longer available"))
-                    job_store.save(record)
+                    finish(job_store.save(record))
                     return
                 if document.format not in FORMATS:
                     job.reject(JobError("unsupported_format", "Document format is not supported"))
-                    job_store.save(record)
+                    finish(job_store.save(record))
                     return
                 job.queue()
                 record = job_store.save(record)
@@ -184,12 +207,13 @@ def create_app(
         except ConcurrentJobUpdate:
             return
 
+        log_event("job.started", **job_fields(record, JobStatus.PROCESSING.value))
         document = find_document(record.document_id)
         if document is None:
             record.job.fail(JobError("corrupted_file", "Document is no longer available"))
         else:
             dispatcher.run_started(record.job, record.operation, document, record.params)
-        job_store.save(record)
+        finish(job_store.save(record))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -200,22 +224,30 @@ def create_app(
             try:
                 job_store.migrate()
             except StorageUnavailable:
-                logger.warning("PostgreSQL is unavailable at startup; readiness will recover")
+                log_event("storage.unavailable", level=logging.WARNING, stage="startup_migrate")
         try:
             processing = job_store.ids_in(JobStatus.PROCESSING)
             pending = job_store.ids_in(JobStatus.UPLOADED, JobStatus.QUEUED)
         except StorageUnavailable:
-            logger.warning("PostgreSQL is unavailable at startup; pending Jobs were not resumed")
+            log_event("storage.unavailable", level=logging.WARNING, stage="startup_recovery")
             processing = []
             pending = []
         for job_id in processing:
             record = require_job(job_id)
             record.job.fail(JobError("interrupted", "Processing was interrupted by a restart"))
-            job_store.save(record)
+            saved = job_store.save(record)
+            log_event(
+                "job.finished",
+                job_id=saved.job.id,
+                operation=saved.operation,
+                outcome=saved.job.status.value,
+                error_code=saved.job.error.code,
+                trigger="startup_recovery",
+            )
 
         async def resume_pending() -> None:
             for job_id in pending:
-                await asyncio.to_thread(process_job, job_id)
+                await asyncio.to_thread(process_job, job_id, None)
 
         recovery = asyncio.create_task(resume_pending())
         try:
@@ -229,6 +261,40 @@ def create_app(
         description="Обработка PDF, DOCX и TXT в доверенной среде. Доступны extract_text, stats и translate.",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def correlate_request(request: Request, call_next):
+        correlation_id = new_correlation_id()
+        request.state.correlation_id = correlation_id
+        started = perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            log_event(
+                "http.request",
+                level=logging.ERROR,
+                correlation_id=correlation_id,
+                method=request.method,
+                path=_route_path(request),
+                status_code=500,
+                duration_ms=round((perf_counter() - started) * 1000, 3),
+                error_type=type(error).__name__,
+            )
+            raise
+        else:
+            fields: dict[str, Any] = {
+                "correlation_id": correlation_id,
+                "method": request.method,
+                "path": _route_path(request),
+                "status_code": response.status_code,
+                "duration_ms": round((perf_counter() - started) * 1000, 3),
+            }
+            job_id = getattr(request.state, "job_id", None)
+            if job_id is not None:
+                fields["job_id"] = job_id
+            log_event("http.request", **fields)
+            response.headers["X-Correlation-ID"] = correlation_id
+            return response
 
     @app.exception_handler(ApiError)
     async def handle_api_error(_: Request, error: ApiError) -> JSONResponse:
@@ -250,7 +316,13 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def handle_unexpected(request: Request, error: Exception) -> JSONResponse:
-        logger.error("Unhandled service error", exc_info=error)
+        log_event(
+            "request.failed",
+            level=logging.ERROR,
+            correlation_id=getattr(request.state, "correlation_id", None),
+            error_type=type(error).__name__,
+            path=_route_path(request),
+        )
         return await handle_api_error(request, ApiError(500, "internal_error", "Internal service error"))
 
     @app.get("/health/live", response_model=HealthResponse, tags=["health"])
@@ -330,26 +402,45 @@ def create_app(
             raise ApiError(409, "idempotency_conflict", str(error),
                            field="Idempotency-Key", job_id=error.job_id) from None
         if outcome.created:
-            background.add_task(process_job, outcome.record.job.id)
+            background.add_task(process_job, outcome.record.job.id, request.state.correlation_id)
+            log_event(
+                "job.created",
+                correlation_id=request.state.correlation_id,
+                job_id=outcome.record.job.id,
+                operation=outcome.record.operation,
+                outcome=outcome.record.job.status.value,
+            )
         else:
             response.status_code = 200
+        request.state.job_id = outcome.record.job.id
         return JobResponse.from_record(outcome.record)
 
     @app.get("/jobs/{id}", responses=error_responses(400, 404), tags=["jobs"])
-    def get_job(id: UUID) -> JobResponse:
-        return JobResponse.from_record(require_job(str(id)))
+    def get_job(id: UUID, request: Request) -> JobResponse:
+        request.state.job_id = str(id)
+        record = require_job(str(id))
+        log_event(
+            "job.status",
+            correlation_id=request.state.correlation_id,
+            job_id=record.job.id,
+            operation=record.operation,
+            outcome=record.job.status.value,
+        )
+        return JobResponse.from_record(record)
 
     @app.get(
         "/jobs/{id}/result", responses=error_responses(400, 404, 409), tags=["jobs"],
         status_code=409, response_model=ErrorBody,
         description="Файловые результаты недоступны. Результат операций находится в GET /jobs/{id}.",
     )
-    def get_file_result(id: UUID) -> ErrorBody:
+    def get_file_result(id: UUID, request: Request) -> ErrorBody:
+        request.state.job_id = str(id)
         record = require_job(str(id))
         raise ApiError(409, "result_not_ready", "File result is not available", status=record.job.status)
 
     @app.post("/jobs/{id}/cancel", responses=error_responses(400, 404, 409), tags=["jobs"])
-    def cancel_job(id: UUID) -> JobResponse:
+    def cancel_job(id: UUID, request: Request) -> JobResponse:
+        request.state.job_id = str(id)
         while True:
             record = require_job(str(id))
             try:
@@ -358,7 +449,15 @@ def create_app(
             except InvalidTransition as error:
                 raise ApiError(409, "invalid_transition", str(error), status=error.current) from None
             try:
-                return JobResponse.from_record(job_store.save(record))
+                saved = job_store.save(record)
+                log_event(
+                    "job.finished",
+                    correlation_id=request.state.correlation_id,
+                    job_id=saved.job.id,
+                    operation=saved.operation,
+                    outcome=saved.job.status.value,
+                )
+                return JobResponse.from_record(saved)
             except ConcurrentJobUpdate:
                 continue
 

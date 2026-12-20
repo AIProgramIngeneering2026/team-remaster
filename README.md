@@ -177,6 +177,42 @@ python -m pytest tests/test_translation_contract.py
 
 Обычный прогон CI также включает эти тесты.
 
+### Журнал событий и correlation ID
+
+Приложение пишет структурированный журнал в `stdout`: одна JSON-строка на событие, уровень задаётся
+`LOG_LEVEL` (по умолчанию `INFO`). Основные события: `job.started` и `job.finished` — начало и
+завершение Job (поля `time`, `level`, `event`, `correlation_id`, `job_id`, `operation`, `outcome`;
+у неуспешного завершения есть `error_code`); `job.created` и `job.status` — создание Job и запрос
+её состояния; `http.request` — один запрос (`correlation_id`, `method`, `path`, `status_code`,
+`duration_ms`, для маршрутов Job также `job_id`); `request.failed` — необработанная ошибка (только
+`error_type`, `correlation_id` и путь, без текста исключения и трассировки).
+
+Каждому HTTP-запросу назначается новый `correlation_id` (UUID); он возвращается в заголовке
+ответа `X-Correlation-ID`. Фоновая обработка, запущенная запросом `POST /jobs`, получает
+`correlation_id` этого запроса: события `job.started` и `job.finished` содержат его вместе с
+`job_id`. Последующий `GET /jobs/{id}` получает собственный `correlation_id`, а его записи
+(`job.status`, `http.request`) содержат тот же `job_id`. Так запросы различимы, а события одной
+Job связываются по `job_id` и `correlation_id` запроса создания.
+
+В журнал не записываются секреты, заголовки, тела запросов, имена файлов и содержимое документов;
+тесты с искусственным секретом проверяют его отсутствие в событиях, включая случай исключения.
+
+Воспроизведение отказа внешней зависимости (fake-сервис перевода отвечает дольше timeout,
+существующие timeout/retry из практики 6 не менялись):
+
+```bash
+python -m pytest tests/test_failure_events.py -q -s
+python scripts/reproduce_translation_failure.py
+```
+
+В контейнере из Compose: `docker compose exec app python scripts/reproduce_translation_failure.py`.
+
+Обе команды завершают Job со статусом `failed` и `error.code = "translation_unavailable"` и
+печатают безопасный фрагмент событий одного запроса. Timeout в журнале подтверждает только
+исход на стороне сервиса; он не доказывает, что внешний сервис не получил запрос и не выполнил
+перевод. Для проверки этой гипотезы нужны журналы/метрики внешнего сервиса, идентификаторы
+запросов на его стороне или сетевой дамп.
+
 ### Хранилище заданий
 
 Основное серверное хранилище — PostgreSQL (`PostgresJobStore`). `DATABASE_URL` вида
