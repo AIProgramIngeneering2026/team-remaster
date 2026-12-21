@@ -3,7 +3,10 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
-from typing import Any, Protocol
+from typing import Any, Protocol, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from remaster.proposal import Decision, Proposal
 
 from remaster.domain.job import Job, JobStatus
 
@@ -47,6 +50,12 @@ def encode_json(value: Any) -> str:
 
 
 class JobStore(Protocol):
+    def proposal_for(self, job_id: str) -> "Proposal | None": ...
+
+    def publish(self, proposal: "Proposal") -> "Proposal": ...
+
+    def decide(self, proposal_id: str, decision: "Decision") -> "Proposal | None": ...
+
     def create(
         self,
         key: str,

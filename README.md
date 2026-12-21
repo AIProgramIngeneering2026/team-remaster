@@ -252,3 +252,30 @@ python -m remaster.storage.transfer \
 `record.job` и передайте запись в `save`. Для следующего перехода используйте
 возвращённую запись с новой ревизией. При `ConcurrentJobUpdate` перечитайте
 Job и проверьте, допустим ли переход из его текущего состояния.
+
+## Практика 8. Советник перевода
+
+Из корня чистого клона с Docker Compose выполните команды ниже. В демонстрации
+FastAPI TestClient запускает приложение с MockAdvisor и заглушкой перевода.
+Реальный провайдер и ключи не нужны. Проверки PostgreSQL используют отдельные
+временные схемы внутри контейнера db.
+
+```sh
+docker compose up --build -d --wait
+docker compose exec app python -m pytest -v -s tests/test_proposals.py tests/test_observability.py::test_proposal_correlation_and_denial
+docker compose exec app sh -c 'TEST_DATABASE_URL="$DATABASE_URL" python -m pytest -v tests/test_postgres_storage.py'
+docker compose down
+```
+
+В выводе теста журнала найдите proposal.denied с reason=invalid_advice,
+затем proposal.ready и proposal.decision. У последних двух одинаковые job_id
+и proposal_id, разные correlation_id. В журнал не попадают текст перевода
+и комментарий оператора. В тесте обновления сначала читаем Job на схеме 001,
+затем запускаем приложение с миграцией 002 и сравниваем GET после перезапуска.
+
+Для завершённой Job translate выполните POST /jobs/{id}/proposal без тела.
+GET по тому же адресу читает сохранённый совет. Передайте id предложения
+в POST /proposals/{id}/decision с JSON
+`{"choice":"accepted","comment":"Проверю перевод"}`.
+Повтор возвращает исходное время. Изменение комментария или выбора даёт 409.
+Принятие совета не запускает перевод. [Примеры и ошибки](docs/advisor.md).

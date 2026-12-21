@@ -18,6 +18,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException
 
+from remaster.advisor import AdviceError, AdviceTool, MockAdvisor, analyze
+from remaster.proposal import Decision, DecisionRequest, Proposal
 from remaster.dispatcher import Dispatcher
 from remaster.domain.job import InvalidTransition, JobError, JobStatus
 from remaster.domain.job_store import (
@@ -133,7 +135,9 @@ def error_responses(*statuses: int) -> dict[int, dict[str, Any]]:
 def create_app(
     data_dir: str | Path | None = None, *,
     store: JobStore | None = None, translation: TranslationClient | None = None,
+    advisor: AdviceTool | None = None,
 ) -> FastAPI:
+    tool = advisor if advisor is not None else MockAdvisor()
     configure_events()
     directory = Path(data_dir or os.environ.get("REMASTER_DATA_DIR", ".remaster-data"))
     documents = directory / "documents"
@@ -460,6 +464,49 @@ def create_app(
                 return JobResponse.from_record(saved)
             except ConcurrentJobUpdate:
                 continue
+
+    @app.post("/jobs/{id}/proposal", responses=error_responses(400, 404, 409, 502, 504))
+    async def propose(id: UUID, request: Request) -> Proposal:
+        job_id = request.state.job_id = str(id)
+        correlation = request.state.correlation_id
+        record = await asyncio.to_thread(require_job, job_id)
+        saved = await asyncio.to_thread(job_store.proposal_for, job_id)
+        if saved is None:
+            try:
+                advice = await analyze(record, tool)
+            except AdviceError as error:
+                log_event("proposal.denied", job_id=job_id, correlation_id=correlation,
+                          reason=error.code)
+                statuses = {"job_not_analyzable": 409, "advisor_timeout": 504,
+                            "invalid_advice": 502}
+                raise ApiError(statuses[error.code], error.code, "Advice unavailable") from error
+            saved = await asyncio.to_thread(job_store.publish, Proposal(job_id=job_id, advice=advice))
+        log_event("proposal.ready", job_id=job_id, proposal_id=saved.id,
+                  correlation_id=correlation)
+        return saved
+
+    @app.get("/jobs/{id}/proposal", responses=error_responses(400, 404))
+    def get_proposal(id: UUID, request: Request) -> Proposal:
+        request.state.job_id = str(id)
+        require_job(str(id))
+        saved = job_store.proposal_for(str(id))
+        if saved is None:
+            raise ApiError(404, "proposal_not_found", "Proposal not found")
+        return saved
+
+    @app.post("/proposals/{id}/decision", responses=error_responses(400, 404, 409))
+    def decide(id: UUID, body: DecisionRequest, request: Request) -> Proposal:
+        saved = job_store.decide(str(id), Decision(**body.model_dump(), decided_at=utc_now()))
+        if saved is None:
+            raise ApiError(404, "proposal_not_found", "Proposal not found")
+        request.state.job_id = saved.job_id
+        fields = dict(job_id=saved.job_id, proposal_id=saved.id,
+                      correlation_id=request.state.correlation_id)
+        if (saved.decision.choice, saved.decision.comment) != (body.choice, body.comment):
+            log_event("proposal.denied", reason="decision_conflict", **fields)
+            raise ApiError(409, "decision_conflict", "Decision already recorded")
+        log_event("proposal.decision", choice=body.choice, **fields)
+        return saved
 
     original_openapi = app.openapi
 
