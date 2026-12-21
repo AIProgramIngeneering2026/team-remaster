@@ -285,6 +285,146 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
           description: Internal Server Error
+  /jobs/{id}/proposal:
+    post:
+      summary: Propose
+      operationId: propose_jobs__id__proposal_post
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Conflict
+        '502':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Gateway
+        '504':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Gateway Timeout
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
+    get:
+      summary: Get Proposal
+      operationId: get_proposal_jobs__id__proposal_get
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
+  /proposals/{id}/decision:
+    post:
+      summary: Decide
+      operationId: decide_proposals__id__decision_post
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Proposal'
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Bad Request
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Not Found
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Conflict
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+          description: Internal Server Error
 components:
   schemas:
     Body_upload_document_documents_post:
@@ -421,3 +561,121 @@ components:
       - failed
       - cancelled
       title: JobStatus
+    Advice:
+      properties:
+        action:
+          type: string
+          enum:
+          - review_translation
+          - check_provider
+          - manual_review
+          title: Action
+        reason:
+          type: string
+          pattern: \S
+          title: Reason
+        evidence:
+          items:
+            $ref: '#/components/schemas/Evidence'
+          type: array
+          minItems: 1
+          title: Evidence
+        confidence:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Confidence
+      additionalProperties: false
+      type: object
+      required:
+      - action
+      - reason
+      - evidence
+      - confidence
+      title: Advice
+    Decision:
+      properties:
+        choice:
+          type: string
+          enum:
+          - accepted
+          - rejected
+          title: Choice
+        comment:
+          type: string
+          pattern: \S
+          title: Comment
+        decided_at:
+          type: string
+          format: date-time
+          title: Decided At
+      additionalProperties: false
+      type: object
+      required:
+      - choice
+      - comment
+      - decided_at
+      title: Decision
+    DecisionRequest:
+      properties:
+        choice:
+          type: string
+          enum:
+          - accepted
+          - rejected
+          title: Choice
+        comment:
+          type: string
+          pattern: \S
+          title: Comment
+      additionalProperties: false
+      type: object
+      required:
+      - choice
+      - comment
+      title: DecisionRequest
+    Evidence:
+      properties:
+        field:
+          type: string
+          enum:
+          - status
+          - error_code
+          title: Field
+        value:
+          type: string
+          title: Value
+      additionalProperties: false
+      type: object
+      required:
+      - field
+      - value
+      title: Evidence
+    Proposal:
+      properties:
+        id:
+          type: string
+          title: Id
+        job_id:
+          type: string
+          title: Job Id
+        advice:
+          $ref: '#/components/schemas/Advice'
+        decision:
+          anyOf:
+          - $ref: '#/components/schemas/Decision'
+          - type: 'null'
+        status:
+          type: string
+          enum:
+          - pending
+          - accepted
+          - rejected
+          title: Status
+          readOnly: true
+      type: object
+      required:
+      - job_id
+      - advice
+      - status
+      title: Proposal

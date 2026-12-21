@@ -63,8 +63,8 @@ def test_migrations_are_applied_once_and_ping_initializes_schema(database_url):
         tables = {row["table_name"] for row in connection.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()"
         )}
-    assert versions == [1]
-    assert {"jobs", "idempotency_keys", "schema_migrations"} <= tables
+    assert versions == [1, 2]
+    assert {"jobs", "idempotency_keys", "schema_migrations", "proposals", "proposal_decisions"} <= tables
 
 
 def test_postgres_replay_conflict_expiry_and_lifecycle(database_url):
@@ -188,3 +188,38 @@ def test_health_endpoints_with_real_postgres_and_unavailable_server(tmp_path, pg
         ready = client.get("/health/ready")
         assert (live.status_code, live.json()) == (200, {"status": "alive"})
         assert (ready.status_code, ready.json()) == (503, {"status": "not_ready"})
+
+
+def test_postgres_proposal_races(pg_store, tmp_path):
+    from test_proposals import race
+    race(pg_store, tmp_path)
+
+
+def test_upgrade_existing_translation_and_restart(database_url, tmp_path):
+    from importlib.resources import files
+    from test_proposals import ACCEPT, seed
+
+    sql = files("remaster.storage").joinpath("migrations_postgres/001_jobs.sql")
+    with psycopg.connect(database_url) as db:
+        db.execute(sql.read_text(encoding="utf-8"))
+        db.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, "
+                   "applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        db.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+    old = PostgresJobStore(database_url)
+    url = seed(old)
+    # No lifespan here: exercise the original HTTP reader before startup migrates the DB.
+    before = TestClient(create_app(tmp_path, store=old)).get(url).json()
+    assert before["result"] == {"text": "bonjour"}
+    path = url + "/proposal"
+    with TestClient(create_app(tmp_path, store=PostgresJobStore(database_url))) as client:
+        assert client.get(url).json() == before
+        assert client.get(path).status_code == 404
+        proposal = client.post(path).json()
+        target = "/proposals/" + proposal["id"] + "/decision"
+        saved = client.post(target, json=ACCEPT).json()
+        assert saved["decision"]["comment"] == ACCEPT["comment"]
+        assert saved["decision"]["decided_at"]
+    with TestClient(create_app(tmp_path, store=PostgresJobStore(database_url))) as client:
+        assert client.get(url).json() == before
+        assert client.get(path).json() == saved
+        assert client.post(target, json=ACCEPT).json() == saved

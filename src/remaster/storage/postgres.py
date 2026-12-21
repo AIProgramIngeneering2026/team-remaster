@@ -11,6 +11,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+from remaster.storage.proposals import SQLProposals
 from remaster.domain.job import Job, JobError, JobStatus
 from remaster.domain.job_store import (
     KEY_LIFETIME,
@@ -36,7 +37,7 @@ def _split_statements(source: str) -> list[str]:
     return [part.strip() for part in source.split(";") if part.strip()]
 
 
-class PostgresJobStore:
+class PostgresJobStore(SQLProposals):
     """JobStore implementation using PostgreSQL and numbered SQL migrations."""
 
     def __init__(
@@ -66,6 +67,11 @@ class PostgresJobStore:
             raise StorageUnavailable("PostgreSQL is unavailable") from error
         finally:
             connection.close()
+
+    _param = "%s"
+
+    def _proposal_connection(self, *, write: bool):
+        return self._connect()
 
     def migrate(self) -> None:
         resources = files("remaster.storage").joinpath("migrations_postgres")

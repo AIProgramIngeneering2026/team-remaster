@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from remaster.storage.proposals import SQLProposals
 from remaster.domain.job import Job, JobError, JobStatus
 from remaster.domain.job_store import (
     KEY_LIFETIME,
@@ -21,7 +22,7 @@ from remaster.domain.job_store import (
 )
 
 
-class SQLiteJobStore:
+class SQLiteJobStore(SQLProposals):
     def __init__(self, path: str | Path, *, clock: Callable[[], datetime] = utc_now) -> None:
         self._path = path
         self._clock = clock
@@ -35,6 +36,9 @@ class SQLiteJobStore:
                 if write:
                     connection.execute("BEGIN IMMEDIATE")
                 yield connection
+
+    def _proposal_connection(self, *, write: bool):
+        return self._connect(write=write)
 
     def migrate(self) -> None:
         resources = files("remaster.storage").joinpath("migrations")

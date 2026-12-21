@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from threading import Lock
 from typing import Any
 
+from remaster.proposal import Decision, Proposal
 from remaster.domain.job import Job, JobStatus
 from remaster.domain.job_store import (
     KEY_LIFETIME,
@@ -23,8 +24,26 @@ class MemoryJobStore:
     def __init__(self, *, clock: Callable[[], datetime] = utc_now) -> None:
         self._clock = clock
         self._lock = Lock()
+        self._proposals: dict[str, Proposal] = {}
         self._jobs: dict[str, StoredJob] = {}
         self._keys: dict[str, tuple[str, str, datetime]] = {}
+
+    def proposal_for(self, job_id: str) -> Proposal | None:
+        with self._lock:
+            return deepcopy(self._proposals.get(job_id))
+
+    def publish(self, proposal: Proposal) -> Proposal:
+        with self._lock:
+            return deepcopy(self._proposals.setdefault(proposal.job_id, deepcopy(proposal)))
+
+    def decide(self, proposal_id: str, decision: Decision) -> Proposal | None:
+        with self._lock:
+            for proposal in self._proposals.values():
+                if proposal.id == proposal_id:
+                    if proposal.decision is None:
+                        proposal.decision = deepcopy(decision)
+                    return deepcopy(proposal)
+            return None
 
     def create(
         self,

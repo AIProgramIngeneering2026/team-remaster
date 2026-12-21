@@ -185,3 +185,36 @@ def test_unexpected_error_event_does_not_expose_exception_message(tmp_path, monk
     assert failed[0]["error_type"] == "RuntimeError"
     assert "error_message" not in failed[0]
     assert "traceback" not in failed[0]
+
+
+def test_proposal_correlation_and_denial(tmp_path):
+    from remaster.advisor import MockAdvisor
+    from test_proposals import seed
+
+    class InvalidOnce(MockAdvisor):
+        invalid = True
+
+        async def run(self, context):
+            result = await super().run(context)
+            if self.invalid:
+                self.invalid = False
+                result["decision"] = "private-instruction"
+            return result
+
+    store = SQLiteJobStore(tmp_path / "journal.db")
+    with recorded_events() as events, TestClient(
+        create_app(tmp_path, store=store, advisor=InvalidOnce())
+    ) as client:
+        path = seed(store) + "/proposal"
+        assert client.post(path).status_code == 502
+        proposal = client.post(path).json()
+        response = client.post("/proposals/" + proposal["id"] + "/decision",
+                               json={"choice": "accepted", "comment": "private-comment"})
+        assert response.status_code == 200
+    denied, ready, decision = [e for e in events if e["event"].startswith("proposal.")]
+    assert denied["reason"] == "invalid_advice"
+    assert ready["job_id"] == decision["job_id"] == denied["job_id"] == proposal["job_id"]
+    assert ready["proposal_id"] == decision["proposal_id"] == proposal["id"]
+    assert ready["correlation_id"] != decision["correlation_id"]
+    assert "private-" not in json.dumps(events)
+    assert "bonjour" not in json.dumps(events)
